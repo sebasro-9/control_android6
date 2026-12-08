@@ -8,12 +8,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
-        with: {python-version: '3.12'}
+        with: {python-version: '3.10'}
       # Misma versión de flet que en requirements.txt, con la herramienta de build
       - run: pip install "flet[cli]==1.1.4" -r requirements.txt
       # Pruebas de la lógica ADB con una TV simulada
       - run: python -m unittest discover -s tests -v
-      - run: flet build apk --module-name control.py --exclude tests --yes
+      - name: Compilar APK
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! flet build apk --module-name control.py --yes -v 2>&1 | tee build.log; then
+            # Deja el final del log como anotación pública para poder leer el error
+            msg=$(tail -n 60 build.log | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=flet build apk falló::$msg"
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: ControlTV_APK

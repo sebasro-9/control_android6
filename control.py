@@ -1,242 +1,394 @@
+"""Control TV Hyundai – interfaz (Flet 1.x).
+
+Toda la lógica ADB vive en tv_adb.py; aquí sólo hay pantalla y eventos.
+"""
+
+import threading
+
 import flet as ft
-from adb_shell.adb_device import AdbDeviceTcp
-from adb_shell.auth.sign_pythonrsa import PythonRSASigner
-from adb_shell.auth.keygen import keygen
-import os
-import socket
-from concurrent.futures import ThreadPoolExecutor
 
-# --- 1. Configuración de Llaves RSA de Android ---
-adbkey = "adbkey"
-if not os.path.exists(adbkey):
-    keygen(adbkey)
-with open(adbkey, "r") as f:
-    priv = f.read()
-with open(adbkey + ".pub", "r") as f:
-    pub = f.read()
-signer = PythonRSASigner(pub, priv)
+import tv_adb
+from tv_adb import Estado, TvController, comando_tecla, comando_texto
 
-dispositivo = None
-ARCHIVO_IP = "ip_guardada.txt"
+# --- Paleta tipo control remoto ---
+FONDO = "#121316"
+CUERPO = "#1e2025"
+TECLA = "#2c2f36"
+TECLA_TEXTO = "#e8eaed"
+ACENTO = "#2196f3"
+ROJO = "#d32f2f"
+
+COLOR_ESTADO = {
+    Estado.DESCONECTADO: "#9e9e9e",
+    Estado.CONECTANDO: "#ffb300",
+    Estado.RECONECTANDO: "#ff7043",
+    Estado.CONECTADO: "#43a047",
+}
+TEXTO_ESTADO = {
+    Estado.DESCONECTADO: "Desconectado",
+    Estado.CONECTANDO: "Conectando…",
+    Estado.RECONECTANDO: "Reconectando…",
+    Estado.CONECTADO: "Conectado",
+}
+
 
 def main(page: ft.Page):
     page.title = "Control TV Hyundai"
     page.theme_mode = ft.ThemeMode.DARK
-    page.vertical_alignment = ft.MainAxisAlignment.CENTER
-    page.horizontal_alignment = ft.CrossAxisAlignment.CENTER
-    page.padding = 20
-    page.scroll = "auto" # Habilita deslizamiento vertical en el celular
+    page.bgcolor = FONDO
+    page.padding = ft.Padding(12, 8, 12, 8)
+    page.scroll = ft.ScrollMode.AUTO
+    page.horizontal_alignment = ft.CrossAxisAlignment.STRETCH
 
-    # --- 2. Variables y Memoria de la App ---
-    ip_inicial = ""
-    if os.path.exists(ARCHIVO_IP):
-        with open(ARCHIVO_IP, "r") as f:
-            ip_inicial = f.read().strip()
+    es_movil = page.platform in (ft.PagePlatform.ANDROID, ft.PagePlatform.IOS)
+    vibrador = ft.HapticFeedback() if es_movil else None
+    if not es_movil:
+        # En la laptop, ventana con forma de celular vertical.
+        page.window.width, page.window.height = 390, 860
 
-    # --- 3. Componentes Visuales Superiores ---
-    campo_ip = ft.TextField(label="IP de la TV", value=ip_inicial, width=180)
-    
-    dropdown_ips = ft.Dropdown(
-        label="Elige tu TV",
-        width=150,
-        visible=False,
-        options=[]
+    # ------------------------------------------------------------------
+    # Datos: carpeta con permiso de escritura, llave y última IP
+    # ------------------------------------------------------------------
+    error_inicio = ""
+    try:
+        carpeta = tv_adb.carpeta_datos()
+        config = tv_adb.Config(carpeta)
+        firmador = tv_adb.cargar_firmador(carpeta)
+    except Exception as e:  # la app debe abrir aunque falle esto
+        print(f"[inicio] {e!r}")
+        error_inicio = f"No se pudo preparar la llave ADB: {e}"
+        config, firmador = None, None
+
+    # ------------------------------------------------------------------
+    # Avisos y estado
+    # ------------------------------------------------------------------
+    punto_estado = ft.Container(width=12, height=12, border_radius=6, bgcolor=COLOR_ESTADO[Estado.DESCONECTADO])
+    texto_estado = ft.Text("Desconectado", size=14, weight=ft.FontWeight.BOLD)
+    texto_detalle = ft.Text("", size=12, color="#b0b3b8", text_align=ft.TextAlign.CENTER)
+
+    def avisar(mensaje: str, color: str = "#b0b3b8"):
+        texto_detalle.value = mensaje
+        texto_detalle.color = color
+        page.schedule_update()
+
+    def al_cambiar_estado(estado: str, mensaje: str):
+        # Llamado desde el hilo ADB: sólo tocar propiedades y programar update.
+        punto_estado.bgcolor = COLOR_ESTADO.get(estado, "#9e9e9e")
+        texto_estado.value = TEXTO_ESTADO.get(estado, estado)
+        if mensaje:
+            texto_detalle.value = mensaje
+            texto_detalle.color = "#ef9a9a" if estado == Estado.RECONECTANDO else "#b0b3b8"
+        page.schedule_update()
+
+    tv = TvController(firmador, al_cambiar_estado) if firmador else None
+
+    # ------------------------------------------------------------------
+    # Barra de conexión
+    # ------------------------------------------------------------------
+    campo_ip = ft.TextField(
+        label="IP de la TV",
+        hint_text="192.168.1.50",
+        value=config.ultima_ip if config else "",
+        dense=True,
+        expand=True,
+        keyboard_type=ft.KeyboardType.NUMBER,
     )
-    
-    def seleccionar_ip_dropdown(e):
-        campo_ip.value = dropdown_ips.value
-        page.update()
-        
-    dropdown_ips.on_change = seleccionar_ip_dropdown
+    lista_ips = ft.Dropdown(label="TVs encontradas", options=[], visible=False, expand=True, dense=True)
+    progreso = ft.ProgressRing(width=18, height=18, stroke_width=2, visible=False)
 
-    texto_estado = ft.Text("Desconectado", color="red", size=16, weight="bold")
-    progreso = ft.ProgressRing(width=20, height=20, visible=False)
-
-    # --- 4. Lógica del Escáner Automático ---
-    def obtener_mi_subred():
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    def conectar(_=None):
+        if not tv:
+            avisar(error_inicio, "#ef9a9a")
+            return
+        ip = (campo_ip.value or "").strip()
         try:
-            s.connect(("8.8.8.8", 80))
-            ip_local = s.getsockname()[0]
-        except Exception:
-            ip_local = "192.168.1.1"
-        finally:
-            s.close()
-        return ".".join(ip_local.split(".")[:3]) + "."
-
-    def verificar_tv(ip, lista_teles):
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(0.3)
-            if sock.connect_ex((ip, 5555)) == 0:
-                lista_teles.append(ip)
-            sock.close()
-        except:
-            pass
-
-    def iniciar_escaneo(e):
-        btn_escanear.disabled = True
-        progreso.visible = True
-        texto_estado.value = "Escaneando red local..."
-        texto_estado.color = "orange"
-        dropdown_ips.visible = False
-        page.update()
-        
-        subred = obtener_mi_subred()
-        teles_encontradas = []
-        
-        with ThreadPoolExecutor(max_workers=60) as executor:
-            ips_a_revisar = [f"{subred}{i}" for i in range(1, 255)]
-            executor.map(lambda ip: verificar_tv(ip, teles_encontradas), ips_a_revisar)
-            
-        btn_escanear.disabled = False
-        progreso.visible = False
-        
-        if len(teles_encontradas) == 0:
-            texto_estado.value = "No se encontró TV en puerto 5555."
-            texto_estado.color = "red"
-        elif len(teles_encontradas) == 1:
-            campo_ip.value = teles_encontradas[0]
-            texto_estado.value = f"¡TV encontrada en {teles_encontradas[0]}!"
-            texto_estado.color = "green"
-        else:
-            campo_ip.value = teles_encontradas[0]
-            dropdown_ips.options = [ft.dropdown.Option(ip) for ip in teles_encontradas]
-            dropdown_ips.value = teles_encontradas[0]
-            dropdown_ips.visible = True
-            texto_estado.value = f"¡Se encontraron {len(teles_encontradas)} dispositivos! Revisa la lista."
-            texto_estado.color = "green"
-            
-        page.update()
-
-    # --- 5. Lógica de Conexión a la TV ---
-    def conectar_tv(e):
-        global dispositivo
-        ip_actual = campo_ip.value.strip()
-        with open(ARCHIVO_IP, "w") as f:
-            f.write(ip_actual)
-        
-        try:
-            texto_estado.value = f"Conectando a {ip_actual}..."
-            texto_estado.color = "orange"
+            tv_adb.ipaddress.IPv4Address(ip)
+        except ValueError:
+            avisar("Escribe una IP válida (ej. 192.168.1.50) o pulsa Buscar.", "#ef9a9a")
             page.update()
-            
-            dispositivo = AdbDeviceTcp(ip_actual, 5555)
-            dispositivo.connect(rsa_keys=[signer], auth_timeout_s=3)
-            
-            texto_estado.value = "¡Conectado y listo!"
-            texto_estado.color = "green"
-        except Exception as error:
-            print(f"Fallo de conexión: {error}")
-            texto_estado.value = "Error al conectar. Verifica que la TV esté encendida."
-            texto_estado.color = "red"
+            return
+        if config:
+            config.guardar_ip(ip)
+        tv.conectar(ip)
+
+    def elegir_ip(e):
+        campo_ip.value = lista_ips.value
         page.update()
+        conectar()
 
-    # --- 6. Lógica de los Botones de Control ---
-    def enviar_comando(comando):
-        global dispositivo
-        if dispositivo:
+    lista_ips.on_select = elegir_ip
+
+    def escanear_en_hilo():
+        try:
+            redes, detectada = tv_adb.redes_a_escanear(campo_ip.value or "")
+            if not detectada:
+                avisar("No detecté tu red; pruebo las más comunes…", "#ffcc80")
+            texto = ", ".join(str(r) for r in redes)
+            avisar(f"Buscando TVs en {texto}…")
+            encontradas = tv_adb.escanear(redes, propias=set(tv_adb.ips_locales()))
+        except Exception as e:
+            print(f"[escaneo] {e!r}")
+            encontradas = []
+            avisar(f"Error al buscar: {e}", "#ef9a9a")
+        else:
+            if not encontradas:
+                avisar(
+                    "No encontré ninguna TV con el puerto 5555 abierto. Revisa que la TV esté "
+                    "encendida y en la misma WiFi, o escribe la red (ej. 192.168.5.) y vuelve a buscar.",
+                    "#ef9a9a",
+                )
+            elif len(encontradas) == 1:
+                campo_ip.value = encontradas[0]
+                avisar(f"TV encontrada en {encontradas[0]}. Conectando…", "#a5d6a7")
+                conectar()
+            else:
+                lista_ips.options = [ft.DropdownOption(ip) for ip in encontradas]
+                lista_ips.value = None
+                lista_ips.visible = True
+                avisar(f"Encontré {len(encontradas)} dispositivos: elige uno en la lista.", "#a5d6a7")
+        finally:
+            boton_buscar.disabled = False
+            progreso.visible = False
+            page.schedule_update()
+
+    def buscar(_):
+        boton_buscar.disabled = True
+        progreso.visible = True
+        lista_ips.visible = False
+        page.update()
+        threading.Thread(target=escanear_en_hilo, name="escaneo", daemon=True).start()
+
+    boton_buscar = ft.IconButton(ft.Icons.SEARCH, tooltip="Buscar TV en la red", on_click=buscar)
+    boton_conectar = ft.IconButton(
+        ft.Icons.LINK, tooltip="Conectar", on_click=conectar,
+        style=ft.ButtonStyle(bgcolor=ACENTO, color="white"),
+    )
+    campo_ip.on_submit = conectar
+
+    # ------------------------------------------------------------------
+    # Envío de teclas
+    # ------------------------------------------------------------------
+    def vibrar():
+        if vibrador:
             try:
-                dispositivo.shell(comando)
-            except Exception as error:
-                print(f"Error ADB: {error}")
-                texto_estado.value = "Error al enviar comando."
-                texto_estado.color = "red"
-                page.update()
+                page.run_task(vibrador.vibrate)
+            except Exception as e:
+                print(f"[vibración] {e!r}")
 
-    # Comandos de Audio
-    def vol_subir(e): enviar_comando("input keyevent 24")
-    def vol_bajar(e): enviar_comando("input keyevent 25")
-    def vol_mute(e): enviar_comando("input keyevent 164")
-    def cambiar_volumen_slider(e):
-        volumen_deseado = int(e.control.value)
-        enviar_comando(f"service call audio 3 i32 3 i32 {volumen_deseado} i32 1")
+    def tecla(nombre):
+        def handler(_):
+            vibrar()
+            if tv:
+                tv.enviar(comando_tecla(nombre), nombre)
+            else:
+                avisar(error_inicio, "#ef9a9a")
+        return handler
 
-    # Comandos ADB de Navegación del Sistema (D-Pad)
-    def nav_arriba(e): enviar_comando("input keyevent 19")
-    def nav_abajo(e): enviar_comando("input keyevent 20")
-    def nav_izquierda(e): enviar_comando("input keyevent 21")
-    def nav_derecha(e): enviar_comando("input keyevent 22")
-    def nav_ok(e): enviar_comando("input keyevent 23")
-    def nav_atras(e): enviar_comando("input keyevent 4") # Botón Back/Atrás
+    def boton(icono=None, texto=None, accion=None, color=TECLA, color_icono=TECLA_TEXTO,
+              ancho=64, alto=52, radio=14, tooltip=None):
+        contenido = (
+            ft.Icon(icono, color=color_icono, size=24) if icono
+            else ft.Text(texto, color=color_icono, weight=ft.FontWeight.BOLD, size=14)
+        )
+        return ft.Container(
+            content=contenido, width=ancho, height=alto, bgcolor=color,
+            border_radius=radio, alignment=ft.Alignment.CENTER,
+            on_click=tecla(accion) if isinstance(accion, (str, int)) else accion,
+            ink=True, tooltip=tooltip,
+        )
 
-    # --- 7. Construcción de la Interfaz Visual ---
-    btn_escanear = ft.ElevatedButton("Buscar TV", on_click=iniciar_escaneo)
-    btn_conectar = ft.ElevatedButton("Conectar ADB", on_click=conectar_tv, color="white", bgcolor="#e65100")
-
-    fila_red = ft.Row([campo_ip, dropdown_ips, btn_escanear, progreso], alignment=ft.MainAxisAlignment.CENTER, wrap=True)
-    
-    slider_volumen = ft.Slider(
-        min=0, max=100, divisions=100, value=15, 
-        label="{value}", on_change_end=cambiar_volumen_slider,
-        width=200, active_color="#2196f3"
+    # --- Fila superior: Power / Fuente / Home / Menú ---
+    fila_superior = ft.Row(
+        [
+            boton(ft.Icons.POWER_SETTINGS_NEW, accion="power", color=ROJO, color_icono="white", tooltip="Encender / apagar"),
+            boton(ft.Icons.INPUT, accion="fuente", tooltip="Fuente / Input"),
+            boton(ft.Icons.HOME, accion="home", tooltip="Inicio"),
+            boton(ft.Icons.MENU, accion="menu", tooltip="Menú"),
+        ],
+        alignment=ft.MainAxisAlignment.SPACE_EVENLY,
     )
 
-    # Panel 1: Audio (Sin botón de energía)
-    panel_volumen = ft.Container(
+    # --- Cruceta circular ---
+    def flecha(icono, accion):
+        return ft.Container(
+            content=ft.Icon(icono, size=34, color=TECLA_TEXTO), width=66, height=66,
+            border_radius=33, alignment=ft.Alignment.CENTER, on_click=tecla(accion), ink=True,
+        )
+
+    cruceta = ft.Container(
+        width=228, height=228, border_radius=114, bgcolor=TECLA,
         content=ft.Column(
             [
-                ft.Text("CONTROL DE VOLUMEN", size=16, weight="bold", color="white70"),
-                ft.Divider(height=5, color="transparent"),
+                flecha(ft.Icons.KEYBOARD_ARROW_UP, "arriba"),
                 ft.Row(
                     [
-                        ft.ElevatedButton("🔉 -1", on_click=vol_bajar),
-                        slider_volumen,
-                        ft.ElevatedButton("🔊 +1", on_click=vol_subir),
+                        flecha(ft.Icons.KEYBOARD_ARROW_LEFT, "izquierda"),
+                        ft.Container(
+                            content=ft.Text("OK", size=20, weight=ft.FontWeight.BOLD, color="white"),
+                            width=84, height=84, border_radius=42, bgcolor=ACENTO,
+                            alignment=ft.Alignment.CENTER, on_click=tecla("ok"), ink=True,
+                        ),
+                        flecha(ft.Icons.KEYBOARD_ARROW_RIGHT, "derecha"),
                     ],
-                    alignment=ft.MainAxisAlignment.CENTER, wrap=True
+                    alignment=ft.MainAxisAlignment.CENTER, spacing=0,
                 ),
-                ft.ElevatedButton("🔇 Mutear TV", on_click=vol_mute, width=140)
+                flecha(ft.Icons.KEYBOARD_ARROW_DOWN, "abajo"),
             ],
-            alignment=ft.MainAxisAlignment.CENTER, horizontal_alignment=ft.CrossAxisAlignment.CENTER
+            alignment=ft.MainAxisAlignment.CENTER,
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=0,
         ),
-        padding=20, border_radius=20, bgcolor="#2b2d31"
     )
 
-    # Panel 2: Cruceta de Navegación del Menú (D-Pad)
-    panel_navegacion = ft.Container(
+    centro_inferior = ft.Column(
+        [
+            boton(ft.Icons.ARROW_BACK, accion="atras", tooltip="Atrás", ancho=72),
+            boton(ft.Icons.PLAY_ARROW, accion="play_pausa", tooltip="Play / Pausa", ancho=72),
+            boton(ft.Icons.VOLUME_OFF, accion="mute", tooltip="Silencio", ancho=72),
+        ],
+        horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8,
+    )
+
+    # --- Balancines VOL y CH ---
+    def balancin(etiqueta, accion_mas, accion_menos):
+        return ft.Container(
+            width=74, bgcolor=TECLA, border_radius=37, padding=ft.Padding(0, 4, 0, 4),
+            content=ft.Column(
+                [
+                    boton(ft.Icons.ADD, accion=accion_mas, color="transparent", ancho=70, alto=56, radio=30),
+                    ft.Text(etiqueta, size=13, weight=ft.FontWeight.BOLD, color="#b0b3b8"),
+                    boton(ft.Icons.REMOVE, accion=accion_menos, color="transparent", ancho=70, alto=56, radio=30),
+                ],
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=2,
+            ),
+        )
+
+    # --- Volumen exacto ---
+    texto_vol = ft.Text("Vol –", size=12, color="#b0b3b8", width=48)
+
+    def al_mover_slider(e):
+        texto_vol.value = f"Vol {int(e.control.value)}"
+        texto_vol.update()
+
+    def al_soltar_slider(e):
+        vibrar()
+        if tv:
+            tv.fijar_volumen(int(e.control.value))
+
+    slider_vol = ft.Slider(
+        min=0, max=15, divisions=15, value=0, label="{value}", expand=True,
+        active_color=ACENTO, on_change=al_mover_slider, on_change_end=al_soltar_slider,
+    )
+
+    def al_leer_volumen(datos):
+        actual, minimo, maximo = datos
+        if maximo > minimo:
+            slider_vol.min, slider_vol.max, slider_vol.divisions = minimo, maximo, maximo - minimo
+        slider_vol.value = min(max(actual, minimo), maximo)
+        texto_vol.value = f"Vol {actual}"
+        page.schedule_update()
+
+    if tv:
+        tv.on_conectado = lambda: tv.leer_volumen(al_leer_volumen)
+
+    fila_balancines = ft.Row(
+        [
+            balancin("VOL", "vol_mas", "vol_menos"),
+            centro_inferior,
+            balancin("CH", "canal_mas", "canal_menos"),
+        ],
+        alignment=ft.MainAxisAlignment.SPACE_EVENLY,
+        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+    )
+
+    # --- Escribir texto en la TV ---
+    campo_texto = ft.TextField(label="Escribir en la TV", dense=True, expand=True)
+
+    def enviar_texto(_=None):
+        texto = campo_texto.value or ""
+        if not texto:
+            return
+        vibrar()
+        if not tv:
+            avisar(error_inicio, "#ef9a9a")
+            return
+        if not texto.isascii():
+            avisar("Ojo: Android 6 no escribe tildes ni ñ con «input text»; se omitirán.", "#ffcc80")
+            texto = "".join(c for c in texto if c.isascii())
+        if tv.enviar(comando_texto(texto), "texto"):
+            campo_texto.value = ""
+            page.update()
+
+    campo_texto.on_submit = enviar_texto
+    fila_texto = ft.Row(
+        [
+            campo_texto,
+            ft.IconButton(ft.Icons.SEND, tooltip="Enviar texto", on_click=enviar_texto),
+            ft.IconButton(ft.Icons.BACKSPACE, tooltip="Borrar en la TV", on_click=tecla("borrar")),
+            ft.IconButton(ft.Icons.KEYBOARD_RETURN, tooltip="Enter", on_click=tecla("enter")),
+        ],
+        spacing=2,
+    )
+
+    # ------------------------------------------------------------------
+    # Composición
+    # ------------------------------------------------------------------
+    cabecera = ft.Row(
+        [
+            ft.Text("Control TV Hyundai", size=20, weight=ft.FontWeight.BOLD),
+            ft.Row([punto_estado, texto_estado], spacing=6),
+        ],
+        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+    )
+
+    cuerpo = ft.Container(
+        bgcolor=CUERPO, border_radius=28, padding=16,
         content=ft.Column(
             [
-                ft.Text("NAVEGACIÓN DE MENÚ", size=16, weight="bold", color="white70"),
-                ft.Divider(height=10, color="transparent"),
-                
-                # Fila de Arriba
-                ft.Row([ft.ElevatedButton("🔼", on_click=nav_arriba, width=65, height=50)], alignment=ft.MainAxisAlignment.CENTER),
-                
-                # Fila Central (Izquierda, OK, Derecha)
-                ft.Row(
-                    [
-                        ft.ElevatedButton("◀️", on_click=nav_izquierda, width=65, height=50),
-                        ft.ElevatedButton("OK", on_click=nav_ok, width=80, height=50, bgcolor="#2196f3", color="white"),
-                        ft.ElevatedButton("▶️", on_click=nav_derecha, width=65, height=50),
-                    ],
-                    alignment=ft.MainAxisAlignment.CENTER
-                ),
-                
-                # Fila de Abajo
-                ft.Row([ft.ElevatedButton("🔽", on_click=nav_abajo, width=65, height=50)], alignment=ft.MainAxisAlignment.CENTER),
-                
-                ft.Divider(height=10, color="transparent"),
-                # Botón de escape/atrás imprescindible para menús
-                ft.ElevatedButton("↩️ Volver / Atrás", on_click=nav_atras, width=160, height=40, bgcolor="#455a64", color="white")
+                fila_superior,
+                ft.Divider(height=6, color="transparent"),
+                cruceta,
+                ft.Divider(height=6, color="transparent"),
+                fila_balancines,
+                ft.Divider(height=4, color="transparent"),
+                ft.Row([ft.Icon(ft.Icons.VOLUME_UP, size=18, color="#b0b3b8"), slider_vol, texto_vol]),
+                fila_texto,
             ],
-            alignment=ft.MainAxisAlignment.CENTER, horizontal_alignment=ft.CrossAxisAlignment.CENTER
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8,
         ),
-        padding=20, border_radius=20, bgcolor="#2b2d31"
     )
 
-    # Añadimos la interfaz completa a la pantalla
-    page.add(
-        ft.Text("📺", size=50),
-        ft.Text("Smart Remote", size=28, weight="bold"),
-        ft.Divider(height=15, color="transparent"),
-        fila_red,
-        btn_conectar,
-        texto_estado,
-        ft.Divider(height=15, color="transparent"),
-        panel_volumen,
-        ft.Divider(height=15, color="transparent"),
-        panel_navegacion
+    # Se estira al ancho del celular, con un máximo de 440 en la laptop.
+    contenedor = ft.Container(
+        max_width=440,
+        content=ft.Column(
+            [
+                cabecera,
+                ft.Row([campo_ip, progreso, boton_buscar, boton_conectar], spacing=4),
+                lista_ips,
+                texto_detalle,
+                cuerpo,
+            ],
+            spacing=10,
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+        ),
     )
+    page.add(ft.Container(content=contenedor, alignment=ft.Alignment.TOP_CENTER))
 
-ft.app(target=main)
+    def al_cerrar(_):
+        if tv:
+            tv.detener()
+
+    page.on_close = al_cerrar
+
+    # ------------------------------------------------------------------
+    # Arranque: mostrar errores o conectar sola a la última IP
+    # ------------------------------------------------------------------
+    if error_inicio:
+        avisar(error_inicio, "#ef9a9a")
+    elif campo_ip.value:
+        conectar()
+    else:
+        avisar("Pulsa 🔍 para buscar tu TV o escribe su IP.")
+
+
+ft.run(main)

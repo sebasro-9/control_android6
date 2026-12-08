@@ -1,0 +1,174 @@
+"""Pruebas de la lógica ADB con una TV simulada (no hace falta la tele).
+
+Ejecutar desde la raíz del repo:  python -m unittest discover -s tests -v
+"""
+
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import tv_adb  # noqa: E402
+from tv_adb import Estado, TvController  # noqa: E402
+
+
+class TvFalsa:
+    """Simula la tele: se puede 'apagar' y 'encender' durante la prueba."""
+
+    def __init__(self):
+        self.encendida = True
+        self.comandos = []
+        self.activos = 0
+        self.max_simultaneos = 0
+        self.conexiones = 0
+        self.salida_media = ""
+        self._lock = threading.Lock()
+
+    def fabrica(self, ip, puerto):
+        tv = self
+
+        class Dispositivo:
+            def connect(self, **kw):
+                if not tv.encendida:
+                    raise ConnectionRefusedError(111, "Connection refused")
+                tv.conexiones += 1
+
+            def shell(self, comando, **kw):
+                if not tv.encendida:
+                    raise OSError(104, "Connection reset by peer")
+                with tv._lock:
+                    tv.activos += 1
+                    tv.max_simultaneos = max(tv.max_simultaneos, tv.activos)
+                time.sleep(0.01)  # da oportunidad a que se pisen si no hay lock
+                with tv._lock:
+                    tv.activos -= 1
+                if comando != "echo ok":
+                    tv.comandos.append(comando)
+                if comando.startswith("media volume"):
+                    return tv.salida_media
+                return "ok"
+
+            def close(self):
+                pass
+
+        return Dispositivo()
+
+
+def esperar(cond, timeout=5.0):
+    fin = time.monotonic() + timeout
+    while time.monotonic() < fin:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+class TestController(unittest.TestCase):
+    def setUp(self):
+        self.tv = TvFalsa()
+        self.eventos = []
+        TvController.LATIDO_S = 0.1
+        TvController.BACKOFF = (0.05, 0.1)
+        self.ctrl = TvController(object(), lambda e, m: self.eventos.append((e, m)), self.tv.fabrica)
+
+    def tearDown(self):
+        self.ctrl.detener()
+
+    def test_conecta(self):
+        self.ctrl.conectar("192.168.1.50")
+        self.assertTrue(esperar(lambda: self.ctrl.estado == Estado.CONECTADO))
+
+    def test_sin_conexion_avisa(self):
+        self.assertFalse(self.ctrl.enviar("input keyevent 3"))
+        self.assertIn("Primero conecta", self.eventos[-1][1])
+
+    def test_toques_simultaneos_no_se_pisan(self):
+        self.ctrl.conectar("192.168.1.50")
+        self.assertTrue(esperar(lambda: self.ctrl.conectado))
+        hilos = [threading.Thread(target=self.ctrl.enviar, args=(f"input keyevent {i}",)) for i in range(15)]
+        for h in hilos:
+            h.start()
+        for h in hilos:
+            h.join()
+        self.assertTrue(esperar(lambda: len(self.tv.comandos) == 15))
+        self.assertEqual(self.tv.max_simultaneos, 1)
+
+    def test_reconecta_sola(self):
+        self.ctrl.conectar("192.168.1.50")
+        self.assertTrue(esperar(lambda: self.ctrl.conectado))
+        self.tv.encendida = False               # se apaga la tele / cae el WiFi
+        self.assertTrue(esperar(lambda: self.ctrl.estado == Estado.RECONECTANDO))
+        self.assertFalse(self.ctrl.enviar("input keyevent 24"))
+        self.tv.encendida = True                # vuelve
+        self.assertTrue(esperar(lambda: self.ctrl.conectado))
+        self.assertGreaterEqual(self.tv.conexiones, 2)
+        self.assertTrue(self.ctrl.enviar("input keyevent 24"))
+        self.assertTrue(esperar(lambda: "input keyevent 24" in self.tv.comandos))
+
+    def test_desconectar(self):
+        self.ctrl.conectar("192.168.1.50")
+        self.assertTrue(esperar(lambda: self.ctrl.conectado))
+        self.ctrl.desconectar()
+        self.assertTrue(esperar(lambda: self.ctrl.estado == Estado.DESCONECTADO))
+
+    def test_volumen_lee_rango_y_alternativa(self):
+        self.tv.salida_media = "[V] will get volume\nvolume is 7 in range [0..15]\n"
+        self.ctrl.conectar("192.168.1.50")
+        self.assertTrue(esperar(lambda: self.ctrl.conectado))
+        leido = []
+        self.ctrl.leer_volumen(leido.append)
+        self.assertTrue(esperar(lambda: leido == [(7, 0, 15)]))
+        # Si 'media' no existe, usa service call con el paquete
+        self.tv.salida_media = "/system/bin/sh: media: not found"
+        self.ctrl.fijar_volumen(9)
+        self.assertTrue(esperar(lambda: any(c.startswith("service call audio 3") for c in self.tv.comandos)))
+        self.assertIn("service call audio 3 i32 3 i32 9 i32 1 s16 com.android.shell", self.tv.comandos)
+
+
+class TestUtilidades(unittest.TestCase):
+    def test_texto_escapado(self):
+        self.assertEqual(tv_adb.comando_texto("hola mundo"), "input text 'hola%smundo'")
+        self.assertEqual(tv_adb.comando_texto("it's & ok"), "input text 'it'\\''s%s&%sok'")
+
+    def test_tecla(self):
+        self.assertEqual(tv_adb.comando_tecla("home"), "input keyevent 3")
+        self.assertEqual(tv_adb.comando_tecla("fuente"), "input keyevent 178")
+
+    def test_carpeta_datos_usa_flet(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["FLET_APP_STORAGE_DATA"] = d
+            try:
+                self.assertEqual(tv_adb.carpeta_datos(), Path(d))
+                cfg = tv_adb.Config(Path(d))
+                cfg.guardar_ip("192.168.0.20")
+                self.assertEqual(tv_adb.Config(Path(d)).ultima_ip, "192.168.0.20")
+                tv_adb.cargar_firmador(Path(d))
+                self.assertTrue((Path(d) / "adbkey").exists())
+            finally:
+                del os.environ["FLET_APP_STORAGE_DATA"]
+
+    def test_redes(self):
+        redes, _ = tv_adb.redes_a_escanear("192.168.5.")
+        self.assertEqual(str(redes[0]), "192.168.5.0/24")
+
+    def test_escaneo_encuentra_puerto(self):
+        import socket
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen()
+        puerto = srv.getsockname()[1]
+        try:
+            import ipaddress
+            r = tv_adb.escanear([ipaddress.IPv4Network("127.0.0.0/30")], puerto=puerto)
+            self.assertEqual(r, ["127.0.0.1"])
+        finally:
+            srv.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

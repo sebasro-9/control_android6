@@ -8,9 +8,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
-        with: {python-version: '3.10'}
-      - run: pip install -r requirements.txt
-      - run: flet build apk --module-name control.py --yes
+        with: {python-version: '3.12'}
+      # Misma versión de flet que en requirements.txt, con la herramienta de build
+      - run: pip install "flet[cli]==1.1.4" -r requirements.txt
+      # Pruebas de la lógica ADB con una TV simulada
+      - run: python -m unittest discover -s tests -v
+      - run: flet build apk --module-name control.py --exclude tests --yes
       - uses: actions/upload-artifact@v4
         with:
           name: ControlTV_APK

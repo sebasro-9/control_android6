@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+build/
+.venv/
+adbkey
+adbkey.pub
+ip_guardada.txt

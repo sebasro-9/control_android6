@@ -129,6 +129,26 @@ def comando_texto(texto: str) -> str:
 _RE_VOL = re.compile(r"volume is (\d+) in range \[(\d+)\.\.(\d+)\]")
 
 
+_RE_PARCEL = re.compile(r"Result: Parcel\(([0-9a-fA-F]{8}) ([0-9a-fA-F]{8})")
+
+
+def parsear_volumen_service(salida: str) -> Optional[tuple[int, int, int]]:
+    """Lee la salida de CMD_LEER_VOL (dos 'service call') → (actual, 0, máximo)."""
+    partes = (salida or "").split("---")
+    if len(partes) != 2:
+        return None
+    vals = []
+    for parte in partes:
+        m = _RE_PARCEL.search(parte)
+        if not m or int(m.group(1), 16) != 0:  # 1.ª palabra != 0 → excepción
+            return None
+        vals.append(int(m.group(2), 16))
+    actual, maximo = vals
+    if maximo <= 0 or actual > maximo:
+        return None
+    return actual, 0, maximo
+
+
 def parsear_volumen(salida: str) -> Optional[tuple[int, int, int]]:
     """Lee la salida de 'media volume --get' → (actual, mínimo, máximo)."""
     m = _RE_VOL.search(salida or "")
@@ -163,7 +183,11 @@ def _mensaje_error(e: BaseException) -> str:
     if nombre == "DeviceAuthError":
         return "La TV no autorizó la conexión. Acepta el aviso «¿Permitir depuración?» en la TV."
     if isinstance(e, (socket.timeout, TimeoutError)) or "Timeout" in nombre:
-        return "La TV no responde (¿apagada, sin WiFi o IP equivocada?)."
+        # Esta TV sólo acepta UNA conexión ADB a la vez: si otro equipo está
+        # conectado, la nueva conexión se queda esperando sin respuesta.
+        return ("La TV no responde. Recuerda que sólo acepta un control a la vez: "
+                "cierra la app en el otro equipo (PC o celular). Si sigue igual, "
+                "desactiva y activa «Depuración USB» en la TV.")
     if isinstance(e, socket.gaierror):
         return "IP no válida."
     if isinstance(e, OSError):
@@ -240,6 +264,23 @@ class TvController:
         self._vaciar_cola()
         self._despertar_hilo()
 
+    def pausar(self) -> None:
+        """Suelta la conexión (app en segundo plano) recordando la IP.
+
+        La TV sólo admite una conexión ADB a la vez, así que no conviene
+        acapararla mientras la app no se está usando.
+        """
+        if self._ip:
+            self._ip_pausada = self._ip
+            self.desconectar()
+
+    def reanudar(self) -> None:
+        """Vuelve a conectar a la IP que había antes de pausar."""
+        ip = getattr(self, "_ip_pausada", "")
+        self._ip_pausada = ""
+        if ip and not self._ip:
+            self.conectar(ip)
+
     def enviar(self, comando: str, etiqueta: str = "", respuesta=None) -> bool:
         """Pone un comando en la cola. Devuelve False si no se pudo."""
         if not self._ip:
@@ -262,36 +303,46 @@ class TvController:
         self._hilo.join(timeout=3)
 
     # --- Volumen ---
+    # En Android 6 (IAudioService): 3 = setStreamVolume, 9 = getStreamVolume,
+    # 11 = getStreamMaxVolume. Comprobado en la TV Hyundai (TV348_ISDB), cuyo
+    # volumen de música va de 0 a 100. 'media volume' no existe hasta Android 7,
+    # así que sólo se usa como respaldo para equipos más nuevos.
+    CMD_LEER_VOL = "service call audio 9 i32 3; echo ---; service call audio 11 i32 3"
+
     def leer_volumen(self, callback: Callable[[tuple[int, int, int]], None]) -> None:
         """Pide a la TV el volumen de música (stream 3) y su rango real."""
         def procesar(salida: str):
-            datos = parsear_volumen(salida)
+            datos = parsear_volumen_service(salida)
             if datos:
                 callback(datos)
-            else:
-                print(f"[tv] No se pudo leer el volumen: {salida!r}")
-        self.enviar("media volume --stream 3 --get", "leer volumen", procesar)
+                return
+            # Respaldo para Android 7+
+            def procesar_media(salida2: str):
+                datos2 = parsear_volumen(salida2)
+                if datos2:
+                    callback(datos2)
+                else:
+                    print(f"[tv] No se pudo leer el volumen: {salida!r} / {salida2!r}")
+            self.enviar("media volume --stream 3 --get", "leer volumen (media)", procesar_media)
+        self.enviar(self.CMD_LEER_VOL, "leer volumen", procesar)
 
     def fijar_volumen(self, nivel: int) -> None:
-        """Fija el volumen exacto.
+        """Fija el volumen exacto (flag 1 = muestra la barra de volumen en la TV).
 
-        En Android 6, 'service call audio 3' es setStreamVolume(stream, índice,
-        flags, String paquete): el comando original no mandaba el paquete y el
-        índice va de 0 al máximo del stream (normalmente 15, no 100). Por eso
-        se usa la herramienta 'media volume', que existe desde Android 4.4 y
-        valida todo. Si fallara, se recurre al service call con el paquete.
+        El comando original no mandaba el String del paquete que espera
+        setStreamVolume; aquí se agrega. Si fallara, se prueba 'media volume'.
         """
         nivel = max(0, int(nivel))
 
         def comprobar(salida: str):
             s = salida.lower()
-            if "not found" in s or "error" in s or "exception" in s or "usage" in s:
-                print(f"[tv] 'media volume' falló ({salida.strip()!r}); uso service call")
-                self.enviar(
-                    f"service call audio 3 i32 3 i32 {nivel} i32 1 s16 com.android.shell",
-                    "volumen (alternativo)",
-                )
-        self.enviar(f"media volume --show --stream 3 --set {nivel}", f"volumen {nivel}", comprobar)
+            if "exception" in s or "error" in s or "not found" in s:
+                print(f"[tv] service call falló ({salida.strip()!r}); pruebo 'media volume'")
+                self.enviar(f"media volume --show --stream 3 --set {nivel}", "volumen (media)")
+        self.enviar(
+            f"service call audio 3 i32 3 i32 {nivel} i32 1 s16 com.android.shell",
+            f"volumen {nivel}", comprobar,
+        )
 
     # --- Internos ---
     def _avisar(self, mensaje: str) -> None:

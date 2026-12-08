@@ -27,6 +27,7 @@ class TvFalsa:
         self.max_simultaneos = 0
         self.conexiones = 0
         self.salida_media = ""
+        self.salida_service = ""
         self._lock = threading.Lock()
 
     def fabrica(self, ip, puerto):
@@ -51,6 +52,8 @@ class TvFalsa:
                     tv.comandos.append(comando)
                 if comando.startswith("media volume"):
                     return tv.salida_media
+                if comando.startswith("service call audio 9"):
+                    return tv.salida_service
                 return "ok"
 
             def close(self):
@@ -116,18 +119,41 @@ class TestController(unittest.TestCase):
         self.ctrl.desconectar()
         self.assertTrue(esperar(lambda: self.ctrl.estado == Estado.DESCONECTADO))
 
-    def test_volumen_lee_rango_y_alternativa(self):
-        self.tv.salida_media = "[V] will get volume\nvolume is 7 in range [0..15]\n"
+    def test_pausar_y_reanudar(self):
+        self.ctrl.conectar("192.168.1.50")
+        self.assertTrue(esperar(lambda: self.ctrl.conectado))
+        self.ctrl.pausar()
+        self.assertTrue(esperar(lambda: self.ctrl.estado == Estado.DESCONECTADO))
+        conexiones = self.tv.conexiones
+        self.ctrl.reanudar()
+        self.assertTrue(esperar(lambda: self.ctrl.conectado))
+        self.assertEqual(self.ctrl.ip, "192.168.1.50")
+        self.assertEqual(self.tv.conexiones, conexiones + 1)
+
+    def test_volumen_android6(self):
+        # Respuesta real de la TV Hyundai (TV348_ISDB): volumen 40 de 100
+        self.tv.salida_service = (
+            "Result: Parcel(00000000 00000028   '....(...')\n---\n"
+            "Result: Parcel(00000000 00000064   '....d...')\n"
+        )
+        self.ctrl.conectar("192.168.1.50")
+        self.assertTrue(esperar(lambda: self.ctrl.conectado))
+        leido = []
+        self.ctrl.leer_volumen(leido.append)
+        self.assertTrue(esperar(lambda: leido == [(40, 0, 100)]))
+        self.ctrl.fijar_volumen(55)
+        self.assertTrue(esperar(
+            lambda: "service call audio 3 i32 3 i32 55 i32 1 s16 com.android.shell" in self.tv.comandos))
+
+    def test_volumen_respaldo_media(self):
+        # Si service call no responde como se espera, prueba 'media volume' (Android 7+)
+        self.tv.salida_service = "service: not found"
+        self.tv.salida_media = "volume is 7 in range [0..15]\n"
         self.ctrl.conectar("192.168.1.50")
         self.assertTrue(esperar(lambda: self.ctrl.conectado))
         leido = []
         self.ctrl.leer_volumen(leido.append)
         self.assertTrue(esperar(lambda: leido == [(7, 0, 15)]))
-        # Si 'media' no existe, usa service call con el paquete
-        self.tv.salida_media = "/system/bin/sh: media: not found"
-        self.ctrl.fijar_volumen(9)
-        self.assertTrue(esperar(lambda: any(c.startswith("service call audio 3") for c in self.tv.comandos)))
-        self.assertIn("service call audio 3 i32 3 i32 9 i32 1 s16 com.android.shell", self.tv.comandos)
 
 
 class TestUtilidades(unittest.TestCase):

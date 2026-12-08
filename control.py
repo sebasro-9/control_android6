@@ -275,7 +275,7 @@ def main(page: ft.Page):
             tv.fijar_volumen(int(e.control.value))
 
     slider_vol = ft.Slider(
-        min=0, max=15, divisions=15, value=0, label="{value}", expand=True,
+        min=0, max=100, divisions=100, value=0, label="{value}", expand=True,
         active_color=ACENTO, on_change=al_mover_slider, on_change_end=al_soltar_slider,
     )
 
@@ -379,6 +379,18 @@ def main(page: ft.Page):
             tv.detener()
 
     page.on_close = al_cerrar
+
+    # La TV sólo acepta una conexión ADB a la vez: en el celular se suelta al
+    # mandar la app a segundo plano y se recupera al volver.
+    def al_cambiar_ciclo(e):
+        if not tv:
+            return
+        if e.state in (ft.AppLifecycleState.PAUSE, ft.AppLifecycleState.DETACH):
+            tv.pausar()
+        elif e.state == ft.AppLifecycleState.RESUME:
+            tv.reanudar()
+
+    page.on_app_lifecycle_state_change = al_cambiar_ciclo
 
     # ------------------------------------------------------------------
     # Arranque: mostrar errores o conectar sola a la última IP

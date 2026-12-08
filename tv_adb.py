@@ -179,7 +179,10 @@ def _mensaje_error(e: BaseException) -> str:
     """Traduce las excepciones típicas a un mensaje entendible."""
     nombre = type(e).__name__
     if isinstance(e, ConnectionRefusedError):
-        return "La TV rechazó la conexión. ¿Está activada la depuración por red (ADB)?"
+        # Pasa tras un corte de luz o desenchufar la TV: el ADB por red no
+        # arranca solo; se reactiva apagando y encendiendo Depuración USB.
+        return ("La TV rechazó la conexión (pasa tras un corte de luz). En la TV abre "
+                "Developer y desactiva y vuelve a activar «Depuración USB».")
     if nombre == "DeviceAuthError":
         return "La TV no autorizó la conexión. Acepta el aviso «¿Permitir depuración?» en la TV."
     if isinstance(e, (socket.timeout, TimeoutError)) or "Timeout" in nombre:

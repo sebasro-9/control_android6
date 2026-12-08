@@ -1,6 +1,9 @@
 name: Build Flet APK
 on:
   push:
+    paths-ignore:
+      - "tv_helper/**"
+      - ".github/workflows/tv_helper.yml"
   workflow_dispatch:
 jobs:
   build:
@@ -17,7 +20,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          if ! flet build apk --module-name control.py --yes -v 2>&1 | tee build.log; then
+          if ! flet build apk --module-name control.py --exclude tv_helper --yes -v 2>&1 | tee build.log; then
             # Deja el final del log como anotación pública para poder leer el error
             msg=$(tail -n 60 build.log | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
             echo "::error title=flet build apk falló::$msg"

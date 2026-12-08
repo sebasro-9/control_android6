@@ -1,0 +1,25 @@
+plugins {
+    id "com.android.application"
+}
+
+android {
+    namespace "com.sebasro.adbalarranque"
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "com.sebasro.adbalarranque"
+        minSdk 23          // la TV es Android 6.0
+        targetSdk 34
+        versionCode 1
+        versionName "1.0"
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    lint {
+        abortOnError false
+    }
+}

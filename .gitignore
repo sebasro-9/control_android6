@@ -5,3 +5,6 @@ build/
 adbkey
 adbkey.pub
 ip_guardada.txt
+tv_helper/.gradle/
+tv_helper/build/
+tv_helper/app/build/

@@ -77,7 +77,8 @@ class TestController(unittest.TestCase):
         self.eventos = []
         TvController.LATIDO_S = 0.1
         TvController.BACKOFF = (0.05, 0.1)
-        self.ctrl = TvController(object(), lambda e, m: self.eventos.append((e, m)), self.tv.fabrica)
+        self.ctrl = TvController(object(), lambda e, m: self.eventos.append((e, m)), self.tv.fabrica,
+                                 buscador=lambda ip: [])
 
     def tearDown(self):
         self.ctrl.detener()
@@ -118,6 +119,49 @@ class TestController(unittest.TestCase):
         self.assertTrue(esperar(lambda: self.ctrl.conectado))
         self.ctrl.desconectar()
         self.assertTrue(esperar(lambda: self.ctrl.estado == Estado.DESCONECTADO))
+
+    def test_busca_la_tv_si_cambia_de_ip(self):
+        # La TV estaba en .3 pero el router le dio la .5
+        fabrica_original = self.tv.fabrica
+
+        def fabrica(ip, puerto):
+            if ip == "192.168.1.3":
+                class Apagada:
+                    def connect(self, **kw):
+                        raise ConnectionRefusedError(111, "Connection refused")
+
+                    def close(self):
+                        pass
+                return Apagada()
+            return fabrica_original(ip, puerto)
+
+        self.ctrl.detener()
+        cambios = []
+        self.ctrl = TvController(object(), lambda e, m: self.eventos.append((e, m)), fabrica,
+                                 buscador=lambda ip: ["192.168.1.5"])
+        self.ctrl.on_ip_cambiada = cambios.append
+        self.ctrl.conectar("192.168.1.3")
+        self.assertTrue(esperar(lambda: self.ctrl.conectado))
+        self.assertEqual(self.ctrl.ip, "192.168.1.5")
+        self.assertEqual(cambios, ["192.168.1.5"])
+
+    def test_no_adivina_si_hay_varias(self):
+        def fabrica(ip, puerto):
+            class Apagada:
+                def connect(self, **kw):
+                    raise ConnectionRefusedError(111, "Connection refused")
+
+                def close(self):
+                    pass
+            return Apagada()
+
+        self.ctrl.detener()
+        self.ctrl = TvController(object(), lambda e, m: self.eventos.append((e, m)), fabrica,
+                                 buscador=lambda ip: ["192.168.1.5", "192.168.1.9"])
+        self.ctrl.conectar("192.168.1.3")
+        self.assertTrue(esperar(lambda: any("varios equipos" in m for _, m in self.eventos)))
+        self.assertEqual(self.ctrl.ip, "192.168.1.3")
+        self.assertFalse(self.ctrl.conectado)
 
     def test_pausar_y_reanudar(self):
         self.ctrl.conectar("192.168.1.50")

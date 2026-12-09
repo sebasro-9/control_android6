@@ -290,6 +290,15 @@ def main(page: ft.Page):
     if tv:
         tv.on_conectado = lambda: tv.leer_volumen(al_leer_volumen)
 
+        def al_cambiar_ip(nueva: str):
+            # Llamado desde el hilo ADB: el router le dio otra IP a la TV.
+            campo_ip.value = nueva
+            if config:
+                config.guardar_ip(nueva)
+            avisar(f"La TV cambió de IP: ahora es {nueva}. Conectando…", "#ffcc80")
+
+        tv.on_ip_cambiada = al_cambiar_ip
+
     fila_balancines = ft.Row(
         [
             balancin("VOL", "vol_mas", "vol_menos"),

@@ -210,6 +210,8 @@ class TvController:
     CMD_TIMEOUT_S = 6.0     # tiempo máximo de un comando
     CADUCIDAD_CMD_S = 3.0   # un toque más viejo que esto ya no se envía
     BACKOFF = (1, 2, 3, 5, 8, 10)
+    FALLOS_PARA_BUSCAR = 2   # tras cuántos fallos seguidos se busca la TV en la red
+    PAUSA_BUSQUEDA_S = 60.0  # no escanear la red más de una vez por minuto
 
     def __init__(
         self,
@@ -217,6 +219,7 @@ class TvController:
         on_estado: Callable[[str, str], None],
         fabrica_dispositivo: Optional[Callable[[str, int], object]] = None,
         puerto: int = ADB_PORT,
+        buscador: Optional[Callable[[str], list[str]]] = None,
     ):
         self._firmador = firmador
         self._on_estado = on_estado
@@ -228,6 +231,11 @@ class TvController:
                 return AdbDeviceTcp(ip, puerto, default_transport_timeout_s=4)
 
         self._fabrica = fabrica_dispositivo
+        # buscador(ip_actual) -> IPs con el puerto ADB abierto (inyectable en pruebas)
+        self._buscador = buscador or (
+            lambda ip: escanear(redes_a_escanear(ip)[0], puerto, propias=set(ips_locales()))
+        )
+        self._ultima_busqueda = -1e9
 
         self._cola: "queue.Queue[_Tarea]" = queue.Queue(maxsize=30)
         self._lock = threading.Lock()          # protege ip/estado
@@ -239,6 +247,8 @@ class TvController:
         self.estado = Estado.DESCONECTADO
         self.ultimo_error = ""
         self.on_conectado: Optional[Callable[[], None]] = None
+        # Se llama (desde el hilo ADB) cuando la TV aparece en otra IP
+        self.on_ip_cambiada: Optional[Callable[[str], None]] = None
 
         self._hilo = threading.Thread(target=self._bucle, name="adb-worker", daemon=True)
         self._hilo.start()
@@ -407,8 +417,31 @@ class TvController:
                 print(f"[tv] Error en on_conectado: {e}")
         return True
 
+    def _buscar_tv(self, ip_actual: str) -> Optional[str]:
+        """La TV no responde en su IP: puede que el router le haya dado otra.
+
+        Escanea la red y, si hay UN SOLO equipo con el puerto 5555 abierto y no
+        es la IP actual, devuelve esa IP. Con varios no adivina.
+        """
+        ahora = time.monotonic()
+        if ahora - self._ultima_busqueda < self.PAUSA_BUSQUEDA_S:
+            return None
+        self._ultima_busqueda = ahora
+        self._avisar(f"No encuentro la TV en {ip_actual}; buscándola en la red…")
+        try:
+            encontradas = [x for x in self._buscador(ip_actual) if x != ip_actual]
+        except Exception as e:
+            print(f"[tv] Error al buscar la TV: {e!r}")
+            return None
+        if len(encontradas) == 1:
+            return encontradas[0]
+        if len(encontradas) > 1:
+            self._avisar(f"Hay varios equipos con ADB ({', '.join(encontradas)}); elige la TV con 🔍.")
+        return None
+
     def _bucle(self) -> None:
         intento = 0
+        fallos_seguidos = 0
         gen_actual = -1
         while not self._parar.is_set():
             with self._lock:
@@ -418,6 +451,7 @@ class TvController:
             if gen != gen_actual:
                 gen_actual = gen
                 intento = 0
+                fallos_seguidos = 0
                 self._cerrar()
                 if not ip:
                     self._poner_estado(Estado.DESCONECTADO, "Desconectado")
@@ -432,7 +466,24 @@ class TvController:
                 self._despertar.clear()
                 if self._intentar_conexion(ip, primera=(intento == 0)):
                     intento = 0
+                    fallos_seguidos = 0
                     continue
+                fallos_seguidos += 1
+                if fallos_seguidos >= self.FALLOS_PARA_BUSCAR:
+                    nueva = self._buscar_tv(ip)
+                    if nueva:
+                        print(f"[tv] La TV cambió de IP: {ip} -> {nueva}")
+                        with self._lock:
+                            if self._generacion == gen_actual:  # nadie la cambió entretanto
+                                self._ip = nueva
+                        if self.on_ip_cambiada:
+                            try:
+                                self.on_ip_cambiada(nueva)
+                            except Exception as e:
+                                print(f"[tv] Error en on_ip_cambiada: {e}")
+                        intento = 0
+                        fallos_seguidos = 0
+                        continue
                 espera = self.BACKOFF[min(intento, len(self.BACKOFF) - 1)]
                 intento += 1
                 self._poner_estado(

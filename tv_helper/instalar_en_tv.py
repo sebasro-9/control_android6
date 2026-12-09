@@ -44,7 +44,8 @@ def main():
         if "Success" not in res:
             sys.exit("La instalación falló.")
         sh(f"pm grant {PAQUETE} android.permission.WRITE_SECURE_SETTINGS")
-        permisos = sh(f"dumpsys package {PAQUETE} | grep -A3 'install permissions\\|runtime permissions\\|WRITE_SECURE'")
+        # El grep de la TV (toybox) no entiende "\|": se usan varios -e
+        permisos = sh(f"dumpsys package {PAQUETE} | grep -e versionName -e granted=")
         # Abrirla una vez: Android no entrega BOOT_COMPLETED a apps nunca abiertas
         sh(f"am start -n {PAQUETE}/.MainActivity")
         ok = "WRITE_SECURE_SETTINGS: granted=true" in permisos

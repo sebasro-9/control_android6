@@ -46,6 +46,16 @@ public class MainActivity extends Activity {
         boton = new Button(this);
         boton.setText("Reactivar ADB ahora");
         boton.setTextSize(20);
+        boton.setTextColor(Color.WHITE);
+        // Azul normal; más claro con el foco del control remoto (en TV se navega con flechas).
+        android.graphics.drawable.StateListDrawable fondo = new android.graphics.drawable.StateListDrawable();
+        fondo.addState(new int[]{android.R.attr.state_focused},
+                new android.graphics.drawable.ColorDrawable(Color.rgb(100, 181, 246)));
+        fondo.addState(new int[]{android.R.attr.state_pressed},
+                new android.graphics.drawable.ColorDrawable(Color.rgb(100, 181, 246)));
+        fondo.addState(new int[]{}, new android.graphics.drawable.ColorDrawable(Color.rgb(25, 118, 210)));
+        boton.setBackground(fondo);
+        boton.setPadding(32, 24, 32, 24);
         boton.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -68,19 +78,32 @@ public class MainActivity extends Activity {
     }
 
     private void mostrarEstado() {
-        boolean permiso = AdbToggler.tienePermiso(this);
+        final boolean permiso = AdbToggler.tienePermiso(this);
         estado.setTextColor(permiso ? Color.rgb(165, 214, 167) : Color.rgb(239, 154, 154));
-        estado.setText((permiso ? "Permiso concedido ✓" : "Falta el permiso: hay que concederlo desde la PC")
-                + "\n\nÚltima vez: " + AdbToggler.ultimoResultado(this));
+        // La comprobación del puerto es de red: no puede ir en el hilo de la interfaz.
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final boolean puerto = AdbToggler.puertoAbierto();
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        estado.setText((permiso ? "Permiso concedido ✓" : "Falta el permiso: hay que concederlo desde la PC")
+                                + "\nPuerto 5555: " + (puerto ? "abierto ✓" : "cerrado")
+                                + "\n\nÚltima vez: " + AdbToggler.ultimoResultado(MainActivity.this));
+                    }
+                });
+            }
+        }).start();
     }
 
     private void reactivarAhora() {
         boton.setEnabled(false);
-        estado.setText("Reactivando…");
+        estado.setText("Reactivando… (puede tardar unos segundos)");
         new Thread(new Runnable() {
             @Override
             public void run() {
-                AdbToggler.reactivar(getApplicationContext(), "a mano");
+                AdbToggler.asegurarAdb(getApplicationContext(), "a mano", true);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
